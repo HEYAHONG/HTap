@@ -1,0 +1,119 @@
+name: windows-msvc
+
+on:
+  push:
+    tags:
+      - testing
+
+permissions:
+  contents: write
+
+concurrency:
+  group: testing-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: windows-msvc (${{ matrix.arch }})
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            msvc_arch: x64
+          - arch: x86
+            msvc_arch: Win32
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure MSVC project
+        run: cmake -S lib -B build -A ${{ matrix.msvc_arch }} -DBUILD_TESTING=ON
+
+      - name: Build library and tests
+        run: cmake --build build --config Release --parallel
+
+      - name: Run unit tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Test drv\win32 TAP scripts
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .github\scripts\test-windows-taps.ps1 -Architecture "${{ matrix.arch }}"
+
+      - name: Stage drv\win32 and install lib
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $arch = '${{ matrix.arch }}'
+          $stage = Join-Path $env:RUNNER_TEMP "stage-windows-$arch"
+          $archive = Join-Path $env:GITHUB_WORKSPACE "HTap-snapshot-windows-$arch.zip"
+          if (Test-Path -LiteralPath $stage) {
+              Remove-Item -LiteralPath $stage -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path (Join-Path $stage 'drv') -Force | Out-Null
+          Copy-Item -LiteralPath 'drv\win32' -Destination (Join-Path $stage 'drv\win32') -Recurse -Force
+          cmake --install build --config Release --prefix (Join-Path $stage 'lib')
+          if ($LASTEXITCODE -ne 0) {
+              throw 'cmake --install failed'
+          }
+          if (Test-Path -LiteralPath $archive) {
+              Remove-Item -LiteralPath $archive -Force
+          }
+          Compress-Archive -Path (Join-Path $stage 'drv'), (Join-Path $stage 'lib') -DestinationPath $archive -CompressionLevel Optimal
+          if (-not (Test-Path -LiteralPath $archive)) {
+              throw 'Snapshot archive was not created'
+          }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
+          try {
+              $entries = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' })
+              foreach ($required in @('drv/win32/htap.bat', 'drv/win32/htap.ps1', 'lib/include/HTap.h')) {
+                  if ($entries -notcontains $required) {
+                      throw "Snapshot archive is missing $required"
+                  }
+              }
+          }
+          finally {
+              $zip.Dispose()
+          }
+          Write-Host "Created $archive"
+
+      - name: Upload snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: htap-windows-${{ matrix.arch }}
+          path: HTap-snapshot-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish testing prerelease
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download packaged snapshots
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish assets to testing prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if gh release view testing --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              break
+            fi
+            if gh release create testing --repo "$GITHUB_REPOSITORY" --title testing --prerelease --notes "HTap testing snapshot"; then
+              break
+            fi
+            sleep 3
+          done
+          gh release view testing --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release edit testing --repo "$GITHUB_REPOSITORY" --title testing --prerelease >/dev/null
+          gh release upload testing dist/* --repo "$GITHUB_REPOSITORY" --clobber

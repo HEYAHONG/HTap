@@ -1,0 +1,106 @@
+name: ubuntu-gcc
+
+on:
+  push:
+    tags:
+      - testing
+
+permissions:
+  contents: write
+
+concurrency:
+  group: testing-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ubuntu-gcc (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            cmake_args: ''
+          - arch: x86
+            cmake_args: '-DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32 -DCMAKE_EXE_LINKER_FLAGS=-m32 -DCMAKE_SHARED_LINKER_FLAGS=-m32'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build
+
+      - name: Install 32-bit GCC multilib
+        if: matrix.arch == 'x86'
+        run: |
+          sudo apt-get install -y g++-multilib
+
+      - name: Configure GCC project
+        run: cmake -S lib -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON ${{ matrix.cmake_args }}
+
+      - name: Build library and tests
+        run: cmake --build build
+
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Test drv/linux TAP script
+        run: bash .github/scripts/test-linux-taps.sh
+
+      - name: Stage drv/linux and install lib
+        run: |
+          set -euo pipefail
+          arch='${{ matrix.arch }}'
+          stage="$RUNNER_TEMP/stage-ubuntu-$arch"
+          archive="HTap-snapshot-ubuntu-$arch.tar.gz"
+          rm -rf "$stage"
+          mkdir -p "$stage/drv"
+          cp -a drv/linux "$stage/drv/linux"
+          cmake --install build --prefix "$stage/lib"
+          rm -f "$archive"
+          tar -czf "$archive" -C "$stage" drv/linux lib
+          tar -tzf "$archive" > "$RUNNER_TEMP/tar-list-$arch.txt"
+          grep -Fxq 'drv/linux/htap.sh' "$RUNNER_TEMP/tar-list-$arch.txt"
+          grep -Fxq 'lib/include/HTap.h' "$RUNNER_TEMP/tar-list-$arch.txt"
+          echo "Created $archive"
+
+      - name: Upload snapshot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: htap-ubuntu-${{ matrix.arch }}
+          path: HTap-snapshot-ubuntu-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish testing prerelease
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download packaged snapshots
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish assets to testing prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3 4 5; do
+            if gh release view testing --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              break
+            fi
+            if gh release create testing --repo "$GITHUB_REPOSITORY" --title testing --prerelease --notes "HTap testing snapshot"; then
+              break
+            fi
+            sleep 3
+          done
+          gh release view testing --repo "$GITHUB_REPOSITORY" >/dev/null
+          gh release edit testing --repo "$GITHUB_REPOSITORY" --title testing --prerelease >/dev/null
+          gh release upload testing dist/* --repo "$GITHUB_REPOSITORY" --clobber
