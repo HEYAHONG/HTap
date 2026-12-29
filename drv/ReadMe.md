@@ -2,7 +2,7 @@
 
 对于Linux系统而言，内核已经支持tap驱动，可直接使用。
 
-对于windows而言采用，openvpn的tap驱动[tap-windows6](https://github.com/OpenVPN/tap-windows6)。
+对于windows而言，采用openvpn的tap驱动[tap-windows6](https://github.com/OpenVPN/tap-windows6)。
 
 # 设备命名规则
 
