@@ -55,6 +55,11 @@ void htap_test_api(void)
     HTAP_CHECK(htap_netif_receive(NULL, buffer, sizeof(buffer)) == 0);
     HTAP_CHECK(htap_netif_receive_frame_length(NULL) == 0);
     HTAP_CHECK(!htap_netif_is_vaild(NULL));
+    std::uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+    HTAP_CHECK(!htap_netif_get_mac_addr(NULL, mac));
+    HTAP_CHECK(!htap_netif_get_mac_addr(NULL, NULL));
+    HTAP_CHECK(!htap_netif_set_mac_addr(NULL, mac));
+    HTAP_CHECK(!htap_netif_set_mac_addr(NULL, NULL));
     htap_netif_disconnect(NULL);
 
     enum_state state = { 0, false, false };

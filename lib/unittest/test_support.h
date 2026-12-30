@@ -13,6 +13,7 @@ void htap_test_report_failure(const char *expression, const char *file, int line
     } while(0)
 
 void htap_test_naming(void);
+void htap_test_mac(void);
 void htap_test_frame_stage(void);
 void htap_test_api(void);
 

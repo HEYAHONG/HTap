@@ -106,6 +106,25 @@ size_t htap_netif_receive(htap_netif_t * htap_netif,uint8_t *buffer,size_t buffe
  */
 size_t htap_netif_receive_frame_length(htap_netif_t * htap_netif);
 
+
+/** \brief 获取mac地址
+ *
+ * \param htap_netif htap_netif_t* 网卡指针
+ * \param hw_mac_addr[6] uint8_t mac地址缓冲
+ * \return bool 是否成功
+ *
+ */
+bool htap_netif_get_mac_addr(htap_netif_t * htap_netif,uint8_t hw_mac_addr[6]);
+
+/** \brief 设置mac地址
+ *
+ * \param htap_netif htap_netif_t* 网卡指针
+ * \param hw_mac_addr[6] const uint8_t mac地址缓冲
+ * \return bool 是否成功
+ *
+ */
+bool htap_netif_set_mac_addr(htap_netif_t * htap_netif,const uint8_t hw_mac_addr[6]);
+
 #ifdef __cplusplus
 }
 #endif

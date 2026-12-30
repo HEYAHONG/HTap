@@ -2,6 +2,7 @@ add_executable(htap_unittest
     test_main.cpp
     test_support.cpp
     test_naming.cpp
+    test_mac.cpp
     test_frame_stage.cpp
     test_api.cpp
 )
@@ -16,6 +17,7 @@ set_target_properties(htap_unittest PROPERTIES
 )
 
 add_test(NAME htap_unittest_naming COMMAND htap_unittest naming)
+add_test(NAME htap_unittest_mac COMMAND htap_unittest mac)
 add_test(NAME htap_unittest_frame_stage COMMAND htap_unittest frame_stage)
 add_test(NAME htap_unittest_api COMMAND htap_unittest api)
 

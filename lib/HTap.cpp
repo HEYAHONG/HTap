@@ -28,7 +28,7 @@
 #define NOMINMAX
 #endif
 #ifndef _WIN32_WINNT
-#define _WIN32_WINNT 0x0600
+#define _WIN32_WINNT 0x0601
 #endif
 
 #include <windows.h>
@@ -36,6 +36,7 @@
 #include <setupapi.h>
 #include <winreg.h>
 
+/* dist.win7 and dist.win10 ship the same TAP-Windows IOCTL definitions. */
 #include "../drv/win32/dist.win10/include/tap-windows.h"
 
 #else
@@ -43,9 +44,11 @@
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/if_arp.h>
 #include <linux/if.h>
 #include <linux/if_tun.h>
 #include <poll.h>
+#include <sys/socket.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
@@ -58,8 +61,10 @@ struct htap_netif
     HANDLE read_event;
     OVERLAPPED read_overlapped;
     bool read_pending;
+    wchar_t device_guid[64];
 #else
     int fd;
+    char name[IFNAMSIZ];
 #endif
     htap_internal::frame_stage rx;
 };
@@ -105,6 +110,7 @@ static const GUID HTAP_GUID_DEVCLASS_NET = {
 struct htap_win_adapter
 {
     std::string name;
+    std::wstring guid;
     std::wstring device_path;
 };
 
@@ -151,6 +157,33 @@ static bool htap_reg_query_string_w(HKEY key, const wchar_t *value_name, std::ws
     buffer.back() = L'\0';
     output.assign(&buffer[0]);
     return !output.empty();
+}
+
+static bool htap_reg_query_value_raw(HKEY key, const wchar_t *value_name, DWORD &type,
+                                     std::vector<BYTE> &data, DWORD &query_error)
+{
+    data.clear();
+    type = 0;
+    query_error = ERROR_SUCCESS;
+    DWORD size = 0;
+    query_error = RegQueryValueExW(key, value_name, NULL, &type, NULL, &size);
+    if(query_error != ERROR_SUCCESS)
+    {
+        return false;
+    }
+    data.resize(size);
+    if(size != 0)
+    {
+        query_error = RegQueryValueExW(key, value_name, NULL, &type, &data[0], &size);
+        if(query_error != ERROR_SUCCESS)
+        {
+            data.clear();
+            type = 0;
+            return false;
+        }
+        data.resize(size);
+    }
+    return true;
 }
 
 static bool htap_win_wchar_equal_icase(const wchar_t *left, const wchar_t *right)
@@ -308,6 +341,7 @@ static bool htap_win_collect_adapters(std::vector<htap_win_adapter> &adapters)
         {
             continue;
         }
+        adapter.guid = guid;
         adapter.device_path = L"\\\\.\\Global\\" + guid + L".tap";
         adapters.push_back(adapter);
     }
@@ -389,6 +423,72 @@ static bool htap_win_set_media_status(htap_netif_t *netif, bool connected)
                           &status, sizeof(status), &status, sizeof(status), &returned);
 }
 
+static void htap_win_close_connection(htap_netif_t *netif)
+{
+    if(netif == NULL)
+    {
+        return;
+    }
+    if(netif->device_handle != NULL)
+    {
+        if(netif->read_pending)
+        {
+            CancelIoEx(netif->device_handle, &netif->read_overlapped);
+            DWORD bytes = 0;
+            GetOverlappedResult(netif->device_handle, &netif->read_overlapped, &bytes, TRUE);
+            netif->read_pending = false;
+        }
+        CloseHandle(netif->device_handle);
+        netif->device_handle = NULL;
+    }
+    if(netif->read_event != NULL)
+    {
+        CloseHandle(netif->read_event);
+        netif->read_event = NULL;
+    }
+    htap_internal::frame_stage_clear(&netif->rx);
+}
+
+static bool htap_win_open_connection(htap_netif_t *netif, const std::wstring &guid)
+{
+    if(netif == NULL || guid.empty())
+    {
+        return false;
+    }
+    const std::wstring device_path = L"\\\\.\\Global\\" + guid + L".tap";
+    HANDLE device_handle = CreateFileW(device_path.c_str(),
+                                       GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                                       OPEN_EXISTING, FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED, NULL);
+    if(device_handle == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+
+    HANDLE read_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if(read_event == NULL)
+    {
+        CloseHandle(device_handle);
+        return false;
+    }
+
+    std::memset(netif, 0, sizeof(*netif));
+    netif->device_handle = device_handle;
+    netif->read_event = read_event;
+    netif->read_pending = false;
+    std::wcsncpy(netif->device_guid, guid.c_str(), sizeof(netif->device_guid) / sizeof(netif->device_guid[0]) - 1);
+    netif->device_guid[sizeof(netif->device_guid) / sizeof(netif->device_guid[0]) - 1] = L'\0';
+    htap_internal::frame_stage_clear(&netif->rx);
+
+    if(!htap_win_set_media_status(netif, true))
+    {
+        CloseHandle(read_event);
+        CloseHandle(device_handle);
+        std::memset(netif, 0, sizeof(*netif));
+        return false;
+    }
+    return true;
+}
+
 static int htap_win_poll_frame(htap_netif_t *netif)
 {
     if(htap_internal::frame_stage_length(&netif->rx) != 0)
@@ -438,6 +538,109 @@ static int htap_win_poll_frame(htap_netif_t *netif)
     return 0;
 }
 
+static std::wstring htap_win_mac_to_network_address(const uint8_t hw_mac_addr[6])
+{
+    static const wchar_t hex_digits[] = L"0123456789ABCDEF";
+    wchar_t buffer[13];
+    for(std::size_t i = 0; i < 6; ++i)
+    {
+        buffer[i * 2] = hex_digits[(hw_mac_addr[i] >> 4) & 0x0Fu];
+        buffer[i * 2 + 1] = hex_digits[hw_mac_addr[i] & 0x0Fu];
+    }
+    buffer[12] = L'\0';
+    return std::wstring(buffer);
+}
+
+static bool htap_win_find_device_by_guid(const std::wstring &guid, HDEVINFO &devices,
+                                         SP_DEVINFO_DATA &device_info, HKEY &driver_key)
+{
+    devices = SetupDiGetClassDevsW(&HTAP_GUID_DEVCLASS_NET, NULL, NULL, DIGCF_PRESENT);
+    driver_key = NULL;
+    if(devices == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+
+    DWORD index = 0;
+    for(;;)
+    {
+        SP_DEVINFO_DATA current;
+        std::memset(&current, 0, sizeof(current));
+        current.cbSize = sizeof(current);
+        if(!SetupDiEnumDeviceInfo(devices, index, &current))
+        {
+            if(GetLastError() == ERROR_NO_MORE_ITEMS)
+            {
+                break;
+            }
+            ++index;
+            continue;
+        }
+        ++index;
+
+        HKEY key = SetupDiOpenDevRegKey(devices, &current, DICS_FLAG_GLOBAL, 0,
+                                        DIREG_DRV, KEY_READ | KEY_SET_VALUE);
+        if(key == INVALID_HANDLE_VALUE)
+        {
+            continue;
+        }
+        std::wstring current_guid;
+        const bool match = htap_reg_query_string_w(key, L"NetCfgInstanceId", current_guid) &&
+                           htap_win_wchar_equal_icase(current_guid.c_str(), guid.c_str());
+        if(match)
+        {
+            device_info = current;
+            driver_key = key;
+            return true;
+        }
+        RegCloseKey(key);
+    }
+    SetupDiDestroyDeviceInfoList(devices);
+    devices = INVALID_HANDLE_VALUE;
+    return false;
+}
+
+static bool htap_win_restart_device(HDEVINFO devices, SP_DEVINFO_DATA *device_info)
+{
+    if(devices == INVALID_HANDLE_VALUE || device_info == NULL)
+    {
+        return false;
+    }
+    SP_PROPCHANGE_PARAMS change;
+    std::memset(&change, 0, sizeof(change));
+    change.ClassInstallHeader.cbSize = sizeof(SP_CLASSINSTALL_HEADER);
+    change.ClassInstallHeader.InstallFunction = DIF_PROPERTYCHANGE;
+    change.StateChange = DICS_PROPCHANGE;
+    change.Scope = DICS_FLAG_CONFIGSPECIFIC;
+    change.HwProfile = 0;
+    if(!SetupDiSetClassInstallParams(devices, device_info, &change.ClassInstallHeader, sizeof(change)))
+    {
+        return false;
+    }
+    return SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, devices, device_info) != FALSE;
+}
+
+static bool htap_win_restore_network_address(HKEY driver_key, bool had_value, DWORD type,
+                                             const std::vector<BYTE> &data)
+{
+    if(driver_key == NULL)
+    {
+        return false;
+    }
+    LONG result = ERROR_SUCCESS;
+    if(had_value)
+    {
+        const BYTE *data_pointer = data.empty() ? NULL : &data[0];
+        result = RegSetValueExW(driver_key, L"NetworkAddress", 0, type, data_pointer,
+                                static_cast<DWORD>(data.size()));
+    }
+    else
+    {
+        result = RegDeleteValueW(driver_key, L"NetworkAddress");
+    }
+    return result == ERROR_SUCCESS;
+}
+
 } // namespace
 
 extern "C" std::size_t htap_enum(htap_enum_callback_t cb, void *usr)
@@ -479,36 +682,11 @@ extern "C" htap_netif_t *htap_netif_connect(const char *htap_netif_name, void *h
             continue;
         }
 
-        HANDLE device_handle = CreateFileW(adapters[i].device_path.c_str(),
-                                           GENERIC_READ | GENERIC_WRITE, 0, NULL,
-                                           OPEN_EXISTING, FILE_ATTRIBUTE_SYSTEM | FILE_FLAG_OVERLAPPED, NULL);
-        if(device_handle == INVALID_HANDLE_VALUE)
-        {
-            continue;
-        }
-
-        HANDLE read_event = CreateEventW(NULL, TRUE, FALSE, NULL);
-        if(read_event == NULL)
-        {
-            CloseHandle(device_handle);
-            return NULL;
-        }
-
         htap_netif_t *netif = htap_align_netif(htap_netif_buffer);
-        std::memset(netif, 0, sizeof(*netif));
-        netif->device_handle = device_handle;
-        netif->read_event = read_event;
-        netif->read_pending = false;
-        htap_internal::frame_stage_clear(&netif->rx);
-
-        if(!htap_win_set_media_status(netif, true))
+        if(htap_win_open_connection(netif, adapters[i].guid))
         {
-            CloseHandle(read_event);
-            CloseHandle(device_handle);
-            std::memset(netif, 0, sizeof(*netif));
-            return NULL;
+            return netif;
         }
-        return netif;
     }
     return NULL;
 }
@@ -521,7 +699,8 @@ extern "C" bool htap_netif_is_vaild(htap_netif_t *htap_netif)
     }
     return htap_netif->device_handle != NULL &&
            htap_netif->device_handle != INVALID_HANDLE_VALUE &&
-           htap_netif->read_event != NULL;
+           htap_netif->read_event != NULL &&
+           htap_netif->device_guid[0] != L'\0';
 }
 
 extern "C" void htap_netif_disconnect(htap_netif_t *htap_netif)
@@ -530,24 +709,126 @@ extern "C" void htap_netif_disconnect(htap_netif_t *htap_netif)
     {
         return;
     }
-    if(htap_netif->device_handle != NULL)
+    htap_win_close_connection(htap_netif);
+    htap_netif->device_guid[0] = L'\0';
+}
+
+extern "C" bool htap_netif_get_mac_addr(htap_netif_t *htap_netif, uint8_t hw_mac_addr[6])
+{
+    if(htap_netif == NULL || hw_mac_addr == NULL || !htap_netif_is_vaild(htap_netif))
     {
-        if(htap_netif->read_pending)
+        return false;
+    }
+    uint8_t buffer[6] = { 0, 0, 0, 0, 0, 0 };
+    DWORD returned = 0;
+    if(!htap_win_ioctl(htap_netif->device_handle, TAP_WIN_IOCTL_GET_MAC,
+                       buffer, sizeof(buffer), buffer, sizeof(buffer), &returned))
+    {
+        return false;
+    }
+    if(returned < sizeof(buffer))
+    {
+        return false;
+    }
+    std::memcpy(hw_mac_addr, buffer, sizeof(buffer));
+    return true;
+}
+
+extern "C" bool htap_netif_set_mac_addr(htap_netif_t *htap_netif, const uint8_t hw_mac_addr[6])
+{
+    if(htap_netif == NULL || hw_mac_addr == NULL || !htap_netif_is_vaild(htap_netif))
+    {
+        return false;
+    }
+
+    uint8_t current_mac[6];
+    if(htap_netif_get_mac_addr(htap_netif, current_mac) &&
+       std::memcmp(current_mac, hw_mac_addr, 6) == 0)
+    {
+        return true;
+    }
+    if(!htap_internal::is_locally_administered_unicast_mac(hw_mac_addr))
+    {
+        return false;
+    }
+
+    const std::wstring guid(htap_netif->device_guid);
+    if(guid.empty())
+    {
+        return false;
+    }
+
+    HDEVINFO devices = INVALID_HANDLE_VALUE;
+    SP_DEVINFO_DATA device_info;
+    std::memset(&device_info, 0, sizeof(device_info));
+    HKEY driver_key = NULL;
+    if(!htap_win_find_device_by_guid(guid, devices, device_info, driver_key))
+    {
+        return false;
+    }
+
+    DWORD previous_network_type = 0;
+    DWORD previous_network_query_error = ERROR_SUCCESS;
+    std::vector<BYTE> previous_network_data;
+    const bool had_previous = htap_reg_query_value_raw(driver_key, L"NetworkAddress",
+                                                       previous_network_type, previous_network_data,
+                                                       previous_network_query_error);
+    if(!had_previous && previous_network_query_error != ERROR_FILE_NOT_FOUND)
+    {
+        RegCloseKey(driver_key);
+        SetupDiDestroyDeviceInfoList(devices);
+        return false;
+    }
+    const std::wstring network_address = htap_win_mac_to_network_address(hw_mac_addr);
+    const DWORD network_address_size = static_cast<DWORD>((network_address.size() + 1) * sizeof(wchar_t));
+    bool result = false;
+
+    if(RegSetValueExW(driver_key, L"NetworkAddress", 0, REG_SZ,
+                      reinterpret_cast<const BYTE *>(network_address.c_str()),
+                      network_address_size) == ERROR_SUCCESS)
+    {
+        htap_win_close_connection(htap_netif);
+        if(htap_win_restart_device(devices, &device_info))
         {
-            CancelIoEx(htap_netif->device_handle, &htap_netif->read_overlapped);
-            DWORD bytes = 0;
-            GetOverlappedResult(htap_netif->device_handle, &htap_netif->read_overlapped, &bytes, TRUE);
-            htap_netif->read_pending = false;
+            for(int attempt = 0; attempt < 100; ++attempt)
+            {
+                if(htap_win_open_connection(htap_netif, guid))
+                {
+                    uint8_t readback[6];
+                    if(htap_netif_get_mac_addr(htap_netif, readback) &&
+                       std::memcmp(readback, hw_mac_addr, 6) == 0)
+                    {
+                        result = true;
+                        break;
+                    }
+                    htap_win_close_connection(htap_netif);
+                }
+                Sleep(100);
+            }
         }
-        CloseHandle(htap_netif->device_handle);
-        htap_netif->device_handle = NULL;
+        if(!result)
+        {
+            const bool restored = htap_win_restore_network_address(driver_key, had_previous,
+                                                                   previous_network_type,
+                                                                   previous_network_data);
+            if(restored)
+            {
+                htap_win_restart_device(devices, &device_info);
+            }
+            for(int attempt = 0; attempt < 100; ++attempt)
+            {
+                if(htap_win_open_connection(htap_netif, guid))
+                {
+                    break;
+                }
+                Sleep(100);
+            }
+        }
     }
-    if(htap_netif->read_event != NULL)
-    {
-        CloseHandle(htap_netif->read_event);
-        htap_netif->read_event = NULL;
-    }
-    htap_internal::frame_stage_clear(&htap_netif->rx);
+
+    RegCloseKey(driver_key);
+    SetupDiDestroyDeviceInfoList(devices);
+    return result;
 }
 
 extern "C" std::size_t htap_netif_send(htap_netif_t *htap_netif, const uint8_t *buffer, size_t buffer_length)
@@ -795,13 +1076,15 @@ extern "C" htap_netif_t *htap_netif_connect(const char *htap_netif_name, void *h
     htap_netif_t *netif = htap_align_netif(htap_netif_buffer);
     std::memset(netif, 0, sizeof(*netif));
     netif->fd = fd;
+    std::strncpy(netif->name, htap_netif_name, sizeof(netif->name) - 1);
+    netif->name[sizeof(netif->name) - 1] = '\0';
     htap_internal::frame_stage_clear(&netif->rx);
     return netif;
 }
 
 extern "C" bool htap_netif_is_vaild(htap_netif_t *htap_netif)
 {
-    return htap_netif != NULL && htap_netif->fd >= 0;
+    return htap_netif != NULL && htap_netif->fd >= 0 && htap_netif->name[0] != '\0';
 }
 
 extern "C" void htap_netif_disconnect(htap_netif_t *htap_netif)
@@ -815,6 +1098,7 @@ extern "C" void htap_netif_disconnect(htap_netif_t *htap_netif)
         close(htap_netif->fd);
         htap_netif->fd = -1;
     }
+    htap_netif->name[0] = '\0';
     htap_internal::frame_stage_clear(&htap_netif->rx);
 }
 
@@ -877,6 +1161,67 @@ extern "C" std::size_t htap_netif_receive(htap_netif_t *htap_netif, uint8_t *buf
         htap_linux_poll_frame(htap_netif);
     }
     return htap_internal::frame_stage_take(&htap_netif->rx, buffer, buffer_length);
+}
+
+extern "C" bool htap_netif_get_mac_addr(htap_netif_t *htap_netif, uint8_t hw_mac_addr[6])
+{
+    if(htap_netif == NULL || hw_mac_addr == NULL || htap_netif->fd < 0 || htap_netif->name[0] == '\0')
+    {
+        return false;
+    }
+
+    int socket_handle = socket(AF_INET, SOCK_DGRAM, 0);
+    if(socket_handle < 0)
+    {
+        return false;
+    }
+    struct ifreq ifr;
+    std::memset(&ifr, 0, sizeof(ifr));
+    std::strncpy(ifr.ifr_name, htap_netif->name, IFNAMSIZ - 1);
+    const int result = ioctl(socket_handle, SIOCGIFHWADDR, &ifr);
+    close(socket_handle);
+    if(result < 0 || ifr.ifr_hwaddr.sa_family != ARPHRD_ETHER)
+    {
+        return false;
+    }
+    std::memcpy(hw_mac_addr, ifr.ifr_hwaddr.sa_data, 6);
+    return true;
+}
+
+extern "C" bool htap_netif_set_mac_addr(htap_netif_t *htap_netif, const uint8_t hw_mac_addr[6])
+{
+    if(htap_netif == NULL || hw_mac_addr == NULL || htap_netif->fd < 0 || htap_netif->name[0] == '\0')
+    {
+        return false;
+    }
+    if(!htap_internal::is_valid_unicast_mac(hw_mac_addr))
+    {
+        return false;
+    }
+
+    int socket_handle = socket(AF_INET, SOCK_DGRAM, 0);
+    if(socket_handle < 0)
+    {
+        return false;
+    }
+    struct ifreq ifr;
+    std::memset(&ifr, 0, sizeof(ifr));
+    std::strncpy(ifr.ifr_name, htap_netif->name, IFNAMSIZ - 1);
+    ifr.ifr_hwaddr.sa_family = ARPHRD_ETHER;
+    std::memcpy(ifr.ifr_hwaddr.sa_data, hw_mac_addr, 6);
+    const int result = ioctl(socket_handle, SIOCSIFHWADDR, &ifr);
+    close(socket_handle);
+    if(result < 0)
+    {
+        return false;
+    }
+
+    uint8_t readback[6];
+    if(!htap_netif_get_mac_addr(htap_netif, readback))
+    {
+        return false;
+    }
+    return std::memcmp(readback, hw_mac_addr, 6) == 0;
 }
 
 #endif

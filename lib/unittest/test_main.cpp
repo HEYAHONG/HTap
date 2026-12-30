@@ -9,6 +9,7 @@ int main(int argc, char **argv)
     if(argc <= 1)
     {
         htap_test_naming();
+        htap_test_mac();
         htap_test_frame_stage();
         htap_test_api();
         selected = true;
@@ -18,6 +19,11 @@ int main(int argc, char **argv)
         if(std::strcmp(argv[1], "naming") == 0)
         {
             htap_test_naming();
+            selected = true;
+        }
+        if(std::strcmp(argv[1], "mac") == 0)
+        {
+            htap_test_mac();
             selected = true;
         }
         if(std::strcmp(argv[1], "frame_stage") == 0)
@@ -34,7 +40,7 @@ int main(int argc, char **argv)
 
     if(!selected)
     {
-        std::printf("Usage: %s [naming|frame_stage|api]\n", argc > 0 ? argv[0] : "htap_unittest");
+        std::printf("Usage: %s [naming|mac|frame_stage|api]\n", argc > 0 ? argv[0] : "htap_unittest");
         return 1;
     }
 

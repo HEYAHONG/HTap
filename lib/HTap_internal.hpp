@@ -39,6 +39,32 @@ inline bool is_htap_name(const char *name)
     return true;
 }
 
+inline bool is_valid_unicast_mac(const std::uint8_t *mac)
+{
+    if(mac == NULL || (mac[0] & 0x01u) != 0)
+    {
+        return false;
+    }
+    bool nonzero = false;
+    for(std::size_t i = 0; i < 6; ++i)
+    {
+        if(mac[i] != 0)
+        {
+            nonzero = true;
+        }
+    }
+    return nonzero;
+}
+
+inline bool is_locally_administered_unicast_mac(const std::uint8_t *mac)
+{
+    if(!is_valid_unicast_mac(mac))
+    {
+        return false;
+    }
+    return (mac[0] & 0x02u) != 0;
+}
+
 struct frame_stage
 {
     std::uint8_t data[FRAME_BUFFER_SIZE];
